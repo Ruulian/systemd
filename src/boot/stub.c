@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later */
 
+#include "console.h"
 #include "cpio.h"
 #include "device-path-util.h"
 #include "devicetree.h"
@@ -27,6 +28,8 @@
 #include "version.h"
 #include "vmm.h"
 
+#define PASSPHRASE_MAX_SIZE 128
+
 /* The list of initrds we combine into one, in the order we want to merge them */
 enum {
         /* The first two are part of the PE binary */
@@ -53,22 +56,33 @@ DECLARE_NOALLOC_SECTION(".sdmagic", "#### LoaderInfo: systemd-stub " GIT_VERSION
 
 DECLARE_SBAT(SBAT_STUB_SECTION_TEXT);
 
-static char16_t* pe_section_to_str16(
-                EFI_LOADED_IMAGE_PROTOCOL *loaded_image,
-                const PeSectionVector *section) {
+#ifdef UKI_COMPONENTS_ENCRYPTION
+static size_t read_passphrase(uint8_t passphrase[PASSPHRASE_MAX_SIZE]) {
+        size_t i = 0;
+        uint64_t key;
 
-        assert(loaded_image);
-        assert(section);
+        while (i < PASSPHRASE_MAX_SIZE && console_key_read(&key, UINT64_MAX) == EFI_SUCCESS &&
+               !IN_SET(key, KEYPRESS(0, 0, '\r'), KEYPRESS(0, 0, '\n'))) {
+                passphrase[i++] = key;
+        }
 
-        if (!PE_SECTION_VECTOR_IS_SET(section))
-                return NULL;
-
-        return xstrn8_to_16((const char *) loaded_image->ImageBase + section->memory_offset, section->memory_size);
+        return i;
 }
 
-static char *pe_section_to_str8(
-                EFI_LOADED_IMAGE_PROTOCOL *loaded_image,
-                const PeSectionVector *section) {
+static void decrypt_component(struct iovec *component, uint8_t *key, size_t key_len) {
+        char *curr;
+
+        assert(iovec_is_set(component));
+        assert(key);
+
+        curr = component->iov_base;
+
+        for (size_t i = 0; i < component->iov_len; i++)
+                curr[i] ^= key[i % key_len];
+}
+#endif
+
+static char16_t *pe_section_to_str16(EFI_LOADED_IMAGE_PROTOCOL *loaded_image, const PeSectionVector *section) {
 
         assert(loaded_image);
         assert(section);
@@ -76,7 +90,19 @@ static char *pe_section_to_str8(
         if (!PE_SECTION_VECTOR_IS_SET(section))
                 return NULL;
 
-        return xstrndup8((const char *)loaded_image->ImageBase + section->memory_offset, section->memory_size);
+        return xstrn8_to_16(
+                        (const char *) loaded_image->ImageBase + section->memory_offset, section->memory_size);
+}
+
+static char *pe_section_to_str8(EFI_LOADED_IMAGE_PROTOCOL *loaded_image, const PeSectionVector *section) {
+
+        assert(loaded_image);
+        assert(section);
+
+        if (!PE_SECTION_VECTOR_IS_SET(section))
+                return NULL;
+
+        return xstrndup8((const char *) loaded_image->ImageBase + section->memory_offset, section->memory_size);
 }
 
 static void combine_measured_flag(int *value, int measured) {
@@ -99,9 +125,11 @@ static void combine_measured_flag(int *value, int measured) {
 }
 
 /* Combine initrds by concatenation in memory */
-static EFI_STATUS combine_initrds(
-                const struct iovec initrds[], size_t n_initrds,
-                Pages *ret_initrd_pages, size_t *ret_initrd_size) {
+static EFI_STATUS
+                combine_initrds(const struct iovec initrds[],
+                                size_t n_initrds,
+                                Pages *ret_initrd_pages,
+                                size_t *ret_initrd_size) {
 
         size_t n = 0;
 
@@ -144,19 +172,19 @@ static EFI_STATUS combine_initrds(
 
 static void export_stub_variables(EFI_LOADED_IMAGE_PROTOCOL *loaded_image, unsigned profile) {
         static const uint64_t stub_features =
-                EFI_STUB_FEATURE_REPORT_BOOT_PARTITION |    /* We set LoaderDevicePartUUID */
-                EFI_STUB_FEATURE_PICK_UP_CREDENTIALS |      /* We pick up credentials from the boot partition */
-                EFI_STUB_FEATURE_PICK_UP_SYSEXTS |          /* We pick up system extensions from the boot partition */
-                EFI_STUB_FEATURE_PICK_UP_CONFEXTS |         /* We pick up configuration extensions from the boot partition */
-                EFI_STUB_FEATURE_THREE_PCRS |               /* We can measure kernel image, parameters and sysext */
-                EFI_STUB_FEATURE_RANDOM_SEED |              /* We pass a random seed to the kernel */
-                EFI_STUB_FEATURE_CMDLINE_ADDONS |           /* We pick up .cmdline addons */
-                EFI_STUB_FEATURE_CMDLINE_SMBIOS |           /* We support extending kernel cmdline from SMBIOS Type #11 */
-                EFI_STUB_FEATURE_DEVICETREE_ADDONS |        /* We pick up .dtb addons */
-                EFI_STUB_FEATURE_MULTI_PROFILE_UKI |        /* We grok the "@1" profile command line argument */
-                EFI_STUB_FEATURE_REPORT_STUB_PARTITION |    /* We set StubDevicePartUUID + StubImageIdentifier */
-                EFI_STUB_FEATURE_REPORT_URL |               /* We set StubDeviceURL + LoaderDeviceURL */
-                0;
+                        EFI_STUB_FEATURE_REPORT_BOOT_PARTITION | /* We set LoaderDevicePartUUID */
+                        EFI_STUB_FEATURE_PICK_UP_CREDENTIALS | /* We pick up credentials from the boot partition */
+                        EFI_STUB_FEATURE_PICK_UP_SYSEXTS | /* We pick up system extensions from the boot partition */
+                        EFI_STUB_FEATURE_PICK_UP_CONFEXTS | /* We pick up configuration extensions from the boot partition */
+                        EFI_STUB_FEATURE_THREE_PCRS | /* We can measure kernel image, parameters and sysext */
+                        EFI_STUB_FEATURE_RANDOM_SEED |    /* We pass a random seed to the kernel */
+                        EFI_STUB_FEATURE_CMDLINE_ADDONS | /* We pick up .cmdline addons */
+                        EFI_STUB_FEATURE_CMDLINE_SMBIOS | /* We support extending kernel cmdline from SMBIOS Type #11 */
+                        EFI_STUB_FEATURE_DEVICETREE_ADDONS | /* We pick up .dtb addons */
+                        EFI_STUB_FEATURE_MULTI_PROFILE_UKI | /* We grok the "@1" profile command line argument */
+                        EFI_STUB_FEATURE_REPORT_STUB_PARTITION | /* We set StubDevicePartUUID + StubImageIdentifier */
+                        EFI_STUB_FEATURE_REPORT_URL |            /* We set StubDeviceURL + LoaderDeviceURL */
+                        0;
 
         assert(loaded_image);
 
@@ -206,7 +234,8 @@ static bool parse_profile_from_cmdline(char16_t **cmdline, unsigned *ret_profile
          * might already contain. */
         if (tail[0] == u' ')
                 tail++;
-        else if (tail[0] != 0) /* If this is neither a space nor the end of the string, it must be something else */
+        else if (tail[0] !=
+                 0) /* If this is neither a space nor the end of the string, it must be something else */
                 goto nothing;
 
         /* Drop prefix */
@@ -255,16 +284,19 @@ static void process_arguments(
         /* The UEFI shell registers EFI_SHELL_PARAMETERS_PROTOCOL onto images it runs. This lets us know that
          * LoadOptions starts with the stub binary path which we want to strip off. */
         EFI_SHELL_PARAMETERS_PROTOCOL *shell;
-        if (BS->HandleProtocol(stub_image, MAKE_GUID_PTR(EFI_SHELL_PARAMETERS_PROTOCOL), (void **) &shell) != EFI_SUCCESS) {
+        if (BS->HandleProtocol(stub_image, MAKE_GUID_PTR(EFI_SHELL_PARAMETERS_PROTOCOL), (void **) &shell) !=
+            EFI_SUCCESS) {
 
                 /* We also do a superficial check whether first character of passed command line
                  * is printable character (for compat with some Dell systems which fill in garbage?). */
-                if (loaded_image->LoadOptionsSize < sizeof(char16_t) || ((const char16_t *) loaded_image->LoadOptions)[0] <= 0x1F)
+                if (loaded_image->LoadOptionsSize < sizeof(char16_t) ||
+                    ((const char16_t *) loaded_image->LoadOptions)[0] <= 0x1F)
                         goto nothing;
 
                 /* Not running from EFI shell, use entire LoadOptions. Note that LoadOptions is a void*, so
                  * it could actually be anything! */
-                char16_t *c = xstrndup16(loaded_image->LoadOptions, loaded_image->LoadOptionsSize / sizeof(char16_t));
+                char16_t *c = xstrndup16(
+                                loaded_image->LoadOptions, loaded_image->LoadOptionsSize / sizeof(char16_t));
                 parse_profile_from_cmdline(&c, ret_profile);
                 *ret_cmdline = mangle_stub_cmdline(c);
                 return;
@@ -297,11 +329,7 @@ nothing:
 }
 
 static EFI_STATUS load_addons_from_dir(
-                EFI_FILE *root,
-                const char16_t *prefix,
-                char16_t ***items,
-                size_t *n_items,
-                size_t *n_allocated) {
+                EFI_FILE *root, const char16_t *prefix, char16_t ***items, size_t *n_items, size_t *n_allocated) {
 
         _cleanup_file_close_ EFI_FILE *extra_dir = NULL;
         _cleanup_free_ EFI_FILE_INFO *dirent = NULL;
@@ -361,9 +389,7 @@ static EFI_STATUS load_addons_from_dir(
 }
 
 static void cmdline_append_and_measure_addons(
-                char16_t *cmdline_addon,
-                char16_t **cmdline_append,
-                int *parameters_measured) {
+                char16_t *cmdline_addon, char16_t **cmdline_append, int *parameters_measured) {
 
         assert(cmdline_append);
         assert(parameters_measured);
@@ -402,7 +428,7 @@ static void named_addon_free_many(NamedAddon *a, size_t n) {
         assert(a || n == 0);
 
         FOREACH_ARRAY(i, a, n)
-                named_addon_done(i);
+        named_addon_done(i);
 
         free(a);
 }
@@ -452,7 +478,7 @@ static inline void iovec_array_extend(struct iovec **arr, size_t *n_arr, struct 
         if (!iovec_is_set(&elem))
                 return;
 
-        *arr = xrealloc(*arr, *n_arr * sizeof(struct iovec), (*n_arr + 1)  * sizeof(struct iovec));
+        *arr = xrealloc(*arr, *n_arr * sizeof(struct iovec), (*n_arr + 1) * sizeof(struct iovec));
         (*arr)[(*n_arr)++] = elem;
 }
 
@@ -530,31 +556,31 @@ static void measure_and_append_ucode_addons(
         }
 }
 
-static void extend_initrds(
-                const struct iovec initrds[static _INITRD_MAX],
-                struct iovec **all_initrds,
-                size_t *n_all_initrds) {
+static void
+                extend_initrds(const struct iovec initrds[static _INITRD_MAX],
+                               struct iovec **all_initrds,
+                               size_t *n_all_initrds) {
 
         assert(initrds);
         assert(all_initrds);
         assert(n_all_initrds);
 
         FOREACH_ARRAY(i, initrds, _INITRD_MAX)
-                iovec_array_extend(all_initrds, n_all_initrds, *i);
+        iovec_array_extend(all_initrds, n_all_initrds, *i);
 }
 
-static EFI_STATUS load_addons(
-                EFI_HANDLE stub_image,
-                EFI_LOADED_IMAGE_PROTOCOL *loaded_image,
-                const char16_t *prefix,
-                const char *uname,
-                char16_t **cmdline,                         /* Both input+output, extended with new addons we find */
-                NamedAddon **devicetree_addons,             /* Ditto */
-                size_t *n_devicetree_addons,
-                NamedAddon **initrd_addons,                 /* Ditto */
-                size_t *n_initrd_addons,
-                NamedAddon **ucode_addons,                  /* Ditto */
-                size_t *n_ucode_addons) {
+static EFI_STATUS
+                load_addons(EFI_HANDLE stub_image,
+                            EFI_LOADED_IMAGE_PROTOCOL *loaded_image,
+                            const char16_t *prefix,
+                            const char *uname,
+                            char16_t **cmdline, /* Both input+output, extended with new addons we find */
+                            NamedAddon **devicetree_addons, /* Ditto */
+                            size_t *n_devicetree_addons,
+                            NamedAddon **initrd_addons, /* Ditto */
+                            size_t *n_initrd_addons,
+                            NamedAddon **ucode_addons, /* Ditto */
+                            size_t *n_ucode_addons) {
 
         _cleanup_strv_free_ char16_t **items = NULL;
         _cleanup_file_close_ EFI_FILE *root = NULL;
@@ -585,7 +611,7 @@ static EFI_STATUS load_addons(
 
         /* Now, sort the files we found, to make this uniform and stable (and to ensure the TPM measurements
          * are not dependent on read order) */
-        sort_pointer_array((void**) items, n_items, (compare_pointer_func_t) strcmp16);
+        sort_pointer_array((void **) items, n_items, (compare_pointer_func_t) strcmp16);
 
         for (size_t i = 0; i < n_items; i++) {
                 PeSectionVector sections[ELEMENTSOF(unified_sections)] = {};
@@ -603,16 +629,16 @@ static EFI_STATUS load_addons(
                  * and with DB, and running with or without shim. */
                 err = shim_load_image(stub_image, addon_path, /* boot_policy= */ false, &addon);
                 if (err != EFI_SUCCESS) {
-                        log_error_status(err,
-                                         "Failed to read '%ls' from '%ls', ignoring: %m",
-                                         items[i],
-                                         addon_spath);
+                        log_error_status(
+                                        err,
+                                        "Failed to read '%ls' from '%ls', ignoring: %m",
+                                        items[i],
+                                        addon_spath);
                         continue;
                 }
 
-                err = BS->HandleProtocol(addon,
-                                         MAKE_GUID_PTR(EFI_LOADED_IMAGE_PROTOCOL),
-                                         (void **) &loaded_addon);
+                err = BS->HandleProtocol(
+                                addon, MAKE_GUID_PTR(EFI_LOADED_IMAGE_PROTOCOL), (void **) &loaded_addon);
                 if (err != EFI_SUCCESS)
                         return log_error_status(err, "Failed to find protocol in %ls: %m", items[i]);
 
@@ -625,9 +651,10 @@ static EFI_STATUS load_addons(
                      !PE_SECTION_VECTOR_IS_SET(sections + UNIFIED_SECTION_UCODE))) {
                         if (err == EFI_SUCCESS)
                                 err = EFI_NOT_FOUND;
-                        log_error_status(err,
-                                         "Unable to locate embedded .cmdline/.dtb/.dtbauto/.initrd/.ucode sections in %ls, ignoring: %m",
-                                         items[i]);
+                        log_error_status(
+                                        err,
+                                        "Unable to locate embedded .cmdline/.dtb/.dtbauto/.initrd/.ucode sections in %ls, ignoring: %m",
+                                        items[i]);
                         continue;
                 }
 
@@ -640,16 +667,19 @@ static EFI_STATUS load_addons(
                 /* Also enforce that, in case it is specified, .uname matches as a quick way to allow
                  * enforcing compatibility with a specific UKI only */
                 if (uname && PE_SECTION_VECTOR_IS_SET(sections + UNIFIED_SECTION_UNAME) &&
-                                !strneq8(uname,
-                                         (const char *)loaded_addon->ImageBase + sections[UNIFIED_SECTION_UNAME].memory_offset,
-                                         sections[UNIFIED_SECTION_UNAME].memory_size)) {
+                    !strneq8(uname,
+                             (const char *) loaded_addon->ImageBase +
+                                             sections[UNIFIED_SECTION_UNAME].memory_offset,
+                             sections[UNIFIED_SECTION_UNAME].memory_size)) {
                         log_error(".uname mismatch between %ls and UKI, ignoring", items[i]);
                         continue;
                 }
 
                 if (cmdline && PE_SECTION_VECTOR_IS_SET(sections + UNIFIED_SECTION_CMDLINE)) {
                         _cleanup_free_ char16_t *tmp = TAKE_PTR(*cmdline),
-                                *extra16 = mangle_stub_cmdline(pe_section_to_str16(loaded_addon, sections + UNIFIED_SECTION_CMDLINE));
+                                                *extra16 = mangle_stub_cmdline(pe_section_to_str16(
+                                                                loaded_addon,
+                                                                sections + UNIFIED_SECTION_CMDLINE));
 
                         *cmdline = xasprintf("%ls%ls%ls", strempty(tmp), isempty(tmp) ? u"" : u" ", extra16);
                 }
@@ -657,9 +687,10 @@ static EFI_STATUS load_addons(
                 // FIXME: do we want to do something else here?
                 // This should behave exactly as .dtb/.dtbauto in the main UKI
                 if (devicetree_addons && PE_SECTION_VECTOR_IS_SET(sections + UNIFIED_SECTION_DTBAUTO)) {
-                        *devicetree_addons = xrealloc(*devicetree_addons,
-                                                      *n_devicetree_addons * sizeof(NamedAddon),
-                                                      (*n_devicetree_addons + 1) * sizeof(NamedAddon));
+                        *devicetree_addons = xrealloc(
+                                        *devicetree_addons,
+                                        *n_devicetree_addons * sizeof(NamedAddon),
+                                        (*n_devicetree_addons + 1) * sizeof(NamedAddon));
 
                         (*devicetree_addons)[(*n_devicetree_addons)++] = (NamedAddon) {
                                 .blob = {
@@ -669,9 +700,10 @@ static EFI_STATUS load_addons(
                                 .filename = xstrdup16(items[i]),
                         };
                 } else if (devicetree_addons && PE_SECTION_VECTOR_IS_SET(sections + UNIFIED_SECTION_DTB)) {
-                        *devicetree_addons = xrealloc(*devicetree_addons,
-                                                      *n_devicetree_addons * sizeof(NamedAddon),
-                                                      (*n_devicetree_addons + 1) * sizeof(NamedAddon));
+                        *devicetree_addons = xrealloc(
+                                        *devicetree_addons,
+                                        *n_devicetree_addons * sizeof(NamedAddon),
+                                        (*n_devicetree_addons + 1) * sizeof(NamedAddon));
 
                         (*devicetree_addons)[(*n_devicetree_addons)++] = (NamedAddon) {
                                 .blob = {
@@ -683,9 +715,10 @@ static EFI_STATUS load_addons(
                 }
 
                 if (initrd_addons && PE_SECTION_VECTOR_IS_SET(sections + UNIFIED_SECTION_INITRD)) {
-                        *initrd_addons = xrealloc(*initrd_addons,
-                                                  *n_initrd_addons * sizeof(NamedAddon),
-                                                  (*n_initrd_addons + 1)  * sizeof(NamedAddon));
+                        *initrd_addons = xrealloc(
+                                        *initrd_addons,
+                                        *n_initrd_addons * sizeof(NamedAddon),
+                                        (*n_initrd_addons + 1) * sizeof(NamedAddon));
                         (*initrd_addons)[(*n_initrd_addons)++] = (NamedAddon) {
                                 .blob = {
                                         .iov_base = xmemdup((const uint8_t*) loaded_addon->ImageBase + sections[UNIFIED_SECTION_INITRD].memory_offset, sections[UNIFIED_SECTION_INITRD].memory_size),
@@ -696,9 +729,10 @@ static EFI_STATUS load_addons(
                 }
 
                 if (ucode_addons && PE_SECTION_VECTOR_IS_SET(sections + UNIFIED_SECTION_UCODE)) {
-                        *ucode_addons = xrealloc(*ucode_addons,
-                                                 *n_ucode_addons * sizeof(NamedAddon),
-                                                 (*n_ucode_addons + 1)  * sizeof(NamedAddon));
+                        *ucode_addons = xrealloc(
+                                        *ucode_addons,
+                                        *n_ucode_addons * sizeof(NamedAddon),
+                                        (*n_ucode_addons + 1) * sizeof(NamedAddon));
                         (*ucode_addons)[(*n_ucode_addons)++] = (NamedAddon) {
                                 .blob = {
                                         .iov_base = xmemdup((const uint8_t*) loaded_addon->ImageBase + sections[UNIFIED_SECTION_UCODE].memory_offset, sections[UNIFIED_SECTION_UCODE].memory_size),
@@ -769,7 +803,8 @@ static void measure_sections(
                 m = false;
                 (void) tpm_log_ipl_event_ascii(
                                 TPM2_PCR_KERNEL_BOOT,
-                                POINTER_TO_PHYSICAL_ADDRESS(loaded_image->ImageBase) + sections[section].memory_offset,
+                                POINTER_TO_PHYSICAL_ADDRESS(loaded_image->ImageBase) +
+                                                sections[section].memory_offset,
                                 sections[section].memory_size,
                                 unified_sections[section],
                                 &m);
@@ -860,7 +895,7 @@ static void generate_sidecar_initrds(
 
         if (pack_cpio(loaded_image,
                       /* dropin_dir= */ NULL,
-                      u".raw",         /* ideally we'd pick up only *.sysext.raw here, but for compat we pick up *.raw instead … */
+                      u".raw", /* ideally we'd pick up only *.sysext.raw here, but for compat we pick up *.raw instead … */
                       u".confext.raw", /* … but then exclude *.confext.raw again */
                       ".extra/sysext",
                       /* dir_mode= */ 0555,
@@ -921,27 +956,27 @@ static void generate_embedded_initrds(
                 size_t initrd_index;
                 const char16_t *filename;
         } table[] = {
-                /* If the PCR signature was embedded in the PE image, then let's wrap it in a cpio and also pass it
-                 * to the kernel, so that it can be read from /.extra/tpm2-pcr-signature.json. Note that this section
-                 * is not measured, neither as raw section (see above), nor as cpio (here), because it is the
-                 * signature of expected PCR values, i.e. its input are PCR measurements, and hence it shouldn't
-                 * itself be input for PCR measurements. */
-                { UNIFIED_SECTION_PCRSIG,  INITRD_PCRSIG, u"tpm2-pcr-signature.json"  },
+  /* If the PCR signature was embedded in the PE image, then let's wrap it in a cpio and also
+  * pass it   to the kernel, so that it can be read from /.extra/tpm2-pcr-signature.json. Note
+  * that this section   is not measured, neither as raw section (see above), nor as cpio (here),
+  * because it is the   signature of expected PCR values, i.e. its input are PCR measurements,
+  * and hence it shouldn't   itself be input for PCR measurements. */
+                { UNIFIED_SECTION_PCRSIG,  INITRD_PCRSIG, u"tpm2-pcr-signature.json"},
 
-                /* If the public key used for the PCR signatures was embedded in the PE image, then let's
-                 * wrap it in a cpio and also pass it to the kernel, so that it can be read from
-                 * /.extra/tpm2-pcr-public-key.pem. This section is already measured above, hence we won't
-                 * measure the cpio. */
-                { UNIFIED_SECTION_PCRPKEY, INITRD_PCRPKEY, u"tpm2-pcr-public-key.pem" },
+ /* If the public key used for the PCR signatures was embedded in the PE image, then let's
+  * wrap it in a cpio and also pass it to the kernel, so that it can be read from
+  * /.extra/tpm2-pcr-public-key.pem. This section is already measured above, hence we won't
+  * measure the cpio. */
+                {UNIFIED_SECTION_PCRPKEY, INITRD_PCRPKEY, u"tpm2-pcr-public-key.pem"},
 
-                /* If we boot a specific profile, let's place the chosen profile in a file that userspace can
-                 * make use of this information reasonably. */
-                { UNIFIED_SECTION_PROFILE, INITRD_PROFILE, u"profile"                 },
+ /* If we boot a specific profile, let's place the chosen profile in a file that userspace can
+  * make use of this information reasonably. */
+                {UNIFIED_SECTION_PROFILE, INITRD_PROFILE,                 u"profile"},
 
-                /* Similar, pass the .osrel section too. Userspace should have this information anyway, but
-                 * it's so nicely symmetric to the .profile section which we pass around, and who knows,
-                 * maybe this is useful to some. */
-                { UNIFIED_SECTION_OSREL,   INITRD_OSREL,   u"os-release"              },
+ /* Similar, pass the .osrel section too. Userspace should have this information anyway, but
+  * it's so nicely symmetric to the .profile section which we pass around, and who knows,
+  * maybe this is useful to some. */
+                {  UNIFIED_SECTION_OSREL,   INITRD_OSREL,              u"os-release"},
         };
 
         assert(loaded_image);
@@ -952,7 +987,7 @@ static void generate_embedded_initrds(
                         continue;
 
                 (void) pack_cpio_literal(
-                                (const uint8_t*) loaded_image->ImageBase + sections[t->section].memory_offset,
+                                (const uint8_t *) loaded_image->ImageBase + sections[t->section].memory_offset,
                                 sections[t->section].memory_size,
                                 ".extra",
                                 t->filename,
@@ -976,32 +1011,35 @@ static void lookup_embedded_initrds(
 
         if (PE_SECTION_VECTOR_IS_SET(sections + UNIFIED_SECTION_INITRD))
                 initrds[INITRD_BASE] = IOVEC_MAKE(
-                                (const uint8_t*) loaded_image->ImageBase + sections[UNIFIED_SECTION_INITRD].memory_offset,
+                                (const uint8_t *) loaded_image->ImageBase +
+                                                sections[UNIFIED_SECTION_INITRD].memory_offset,
                                 sections[UNIFIED_SECTION_INITRD].memory_size);
 
         if (PE_SECTION_VECTOR_IS_SET(sections + UNIFIED_SECTION_UCODE))
                 initrds[INITRD_UCODE] = IOVEC_MAKE(
-                                (const uint8_t*) loaded_image->ImageBase + sections[UNIFIED_SECTION_UCODE].memory_offset,
+                                (const uint8_t *) loaded_image->ImageBase +
+                                                sections[UNIFIED_SECTION_UCODE].memory_offset,
                                 sections[UNIFIED_SECTION_UCODE].memory_size);
 }
 
 static void export_pcr_variables(
-                int sections_measured,
-                int parameters_measured,
-                int sysext_measured,
-                int confext_measured) {
+                int sections_measured, int parameters_measured, int sysext_measured, int confext_measured) {
 
         /* After we are done with measuring, set an EFI variable that tells userspace this was done
          * successfully, and encode in it which PCR was used. */
 
         if (sections_measured > 0)
-                (void) efivar_set_uint64_str16(MAKE_GUID_PTR(LOADER), u"StubPcrKernelImage", TPM2_PCR_KERNEL_BOOT, 0);
+                (void) efivar_set_uint64_str16(
+                                MAKE_GUID_PTR(LOADER), u"StubPcrKernelImage", TPM2_PCR_KERNEL_BOOT, 0);
         if (parameters_measured > 0)
-                (void) efivar_set_uint64_str16(MAKE_GUID_PTR(LOADER), u"StubPcrKernelParameters", TPM2_PCR_KERNEL_CONFIG, 0);
+                (void) efivar_set_uint64_str16(
+                                MAKE_GUID_PTR(LOADER), u"StubPcrKernelParameters", TPM2_PCR_KERNEL_CONFIG, 0);
         if (sysext_measured > 0)
-                (void) efivar_set_uint64_str16(MAKE_GUID_PTR(LOADER), u"StubPcrInitRDSysExts", TPM2_PCR_SYSEXTS, 0);
+                (void) efivar_set_uint64_str16(
+                                MAKE_GUID_PTR(LOADER), u"StubPcrInitRDSysExts", TPM2_PCR_SYSEXTS, 0);
         if (confext_measured > 0)
-                (void) efivar_set_uint64_str16(MAKE_GUID_PTR(LOADER), u"StubPcrInitRDConfExts", TPM2_PCR_KERNEL_CONFIG, 0);
+                (void) efivar_set_uint64_str16(
+                                MAKE_GUID_PTR(LOADER), u"StubPcrInitRDConfExts", TPM2_PCR_KERNEL_CONFIG, 0);
 }
 
 static void install_embedded_devicetree(
@@ -1027,23 +1065,23 @@ static void install_embedded_devicetree(
 
         err = devicetree_install_from_memory(
                         dt_state,
-                        (const uint8_t*) loaded_image->ImageBase + sections[section].memory_offset,
+                        (const uint8_t *) loaded_image->ImageBase + sections[section].memory_offset,
                         sections[section].memory_size);
         if (err != EFI_SUCCESS)
                 log_error_status(err, "Error loading embedded devicetree, ignoring: %m");
 }
 
-static void load_all_addons(
-                EFI_HANDLE image,
-                EFI_LOADED_IMAGE_PROTOCOL *loaded_image,
-                const char *uname,
-                char16_t **cmdline_addons,
-                NamedAddon **dt_addons,
-                size_t *n_dt_addons,
-                NamedAddon **initrd_addons,
-                size_t *n_initrd_addons,
-                NamedAddon **ucode_addons,
-                size_t *n_ucode_addons) {
+static void
+                load_all_addons(EFI_HANDLE image,
+                                EFI_LOADED_IMAGE_PROTOCOL *loaded_image,
+                                const char *uname,
+                                char16_t **cmdline_addons,
+                                NamedAddon **dt_addons,
+                                size_t *n_dt_addons,
+                                NamedAddon **initrd_addons,
+                                size_t *n_initrd_addons,
+                                NamedAddon **ucode_addons,
+                                size_t *n_ucode_addons) {
 
         EFI_STATUS err;
 
@@ -1092,9 +1130,9 @@ static void load_all_addons(
                 log_error_status(err, "Error loading UKI-specific addons, ignoring: %m");
 }
 
-static void display_splash(
-                EFI_LOADED_IMAGE_PROTOCOL *loaded_image,
-                const PeSectionVector sections[static _UNIFIED_SECTION_MAX]) {
+static void
+                display_splash(EFI_LOADED_IMAGE_PROTOCOL *loaded_image,
+                               const PeSectionVector sections[static _UNIFIED_SECTION_MAX]) {
 
         assert(loaded_image);
         assert(sections);
@@ -1102,13 +1140,15 @@ static void display_splash(
         if (!PE_SECTION_VECTOR_IS_SET(sections + UNIFIED_SECTION_SPLASH))
                 return;
 
-        graphics_splash((const uint8_t*) loaded_image->ImageBase + sections[UNIFIED_SECTION_SPLASH].memory_offset, sections[UNIFIED_SECTION_SPLASH].memory_size);
+        graphics_splash((const uint8_t *) loaded_image->ImageBase +
+                                        sections[UNIFIED_SECTION_SPLASH].memory_offset,
+                        sections[UNIFIED_SECTION_SPLASH].memory_size);
 }
 
-static EFI_STATUS find_sections(
-                EFI_LOADED_IMAGE_PROTOCOL *loaded_image,
-                unsigned profile,
-                PeSectionVector sections[static _UNIFIED_SECTION_MAX]) {
+static EFI_STATUS
+                find_sections(EFI_LOADED_IMAGE_PROTOCOL *loaded_image,
+                              unsigned profile,
+                              PeSectionVector sections[static _UNIFIED_SECTION_MAX]) {
 
         EFI_STATUS err;
 
@@ -1141,7 +1181,9 @@ static EFI_STATUS find_sections(
                                 profile,
                                 /* validate_base= */ PTR_TO_SIZE(loaded_image->ImageBase),
                                 sections);
-                if (err != EFI_SUCCESS && !(err == EFI_NOT_FOUND && profile == 0)) /* the first profile is implied if it doesn't exist */
+                if (err != EFI_SUCCESS &&
+                    !(err == EFI_NOT_FOUND &&
+                      profile == 0)) /* the first profile is implied if it doesn't exist */
                         return log_error_status(err, "Unable to locate embedded per-profile PE sections: %m");
         }
 
@@ -1168,7 +1210,8 @@ static void settle_command_line(
          * a cmdline baked into the UKI or we are in confidential VM mode. */
 
         if (!isempty(*cmdline)) {
-                if (secure_boot_enabled() && (PE_SECTION_VECTOR_IS_SET(sections + UNIFIED_SECTION_CMDLINE) || is_confidential_vm()))
+                if (secure_boot_enabled() &&
+                    (PE_SECTION_VECTOR_IS_SET(sections + UNIFIED_SECTION_CMDLINE) || is_confidential_vm()))
                         /* Drop the custom cmdline */
                         *cmdline = mfree(*cmdline);
                 else {
@@ -1184,7 +1227,8 @@ static void settle_command_line(
 
         /* No cmdline specified? Or suppressed? Then let's take the one from the UKI, if there is any. */
         if (isempty(*cmdline))
-                *cmdline = mangle_stub_cmdline(pe_section_to_str16(loaded_image, sections + UNIFIED_SECTION_CMDLINE));
+                *cmdline = mangle_stub_cmdline(
+                                pe_section_to_str16(loaded_image, sections + UNIFIED_SECTION_CMDLINE));
 }
 
 static void measure_profile(unsigned profile, int *parameters_measured) {
@@ -1218,6 +1262,10 @@ static EFI_STATUS run(EFI_HANDLE image) {
         size_t n_all_initrds = 0;
         unsigned profile = 0;
         EFI_STATUS err;
+#ifdef UKI_COMPONENTS_ENCRYPTION
+        size_t passphrase_len = 0;
+        uint8_t passphrase[PASSPHRASE_MAX_SIZE] = { 0 };
+#endif
 
         err = BS->HandleProtocol(image, MAKE_GUID_PTR(EFI_LOADED_IMAGE_PROTOCOL), (void **) &loaded_image);
         if (err != EFI_SUCCESS)
@@ -1251,7 +1299,16 @@ static EFI_STATUS run(EFI_HANDLE image) {
         CLEANUP_ARRAY(dt_addons, n_dt_addons, named_addon_free_many);
         CLEANUP_ARRAY(initrd_addons, n_initrd_addons, named_addon_free_many);
         CLEANUP_ARRAY(ucode_addons, n_ucode_addons, named_addon_free_many);
-        load_all_addons(image, loaded_image, uname, &cmdline_addons, &dt_addons, &n_dt_addons, &initrd_addons, &n_initrd_addons, &ucode_addons, &n_ucode_addons);
+        load_all_addons(image,
+                        loaded_image,
+                        uname,
+                        &cmdline_addons,
+                        &dt_addons,
+                        &n_dt_addons,
+                        &initrd_addons,
+                        &n_initrd_addons,
+                        &ucode_addons,
+                        &n_ucode_addons);
 
         /* If we have any extra command line to add via PE addons, load them now and append, and measure the
          * additions together, after the embedded options, but before the smbios ones, so that the order is
@@ -1268,7 +1325,8 @@ static EFI_STATUS run(EFI_HANDLE image) {
         install_addon_devicetrees(&dt_state, dt_addons, n_dt_addons, &parameters_measured);
 
         /* Generate & find all initrds */
-        generate_sidecar_initrds(loaded_image, initrds, &parameters_measured, &sysext_measured, &confext_measured);
+        generate_sidecar_initrds(
+                        loaded_image, initrds, &parameters_measured, &sysext_measured, &confext_measured);
         generate_embedded_initrds(loaded_image, sections, initrds);
         lookup_embedded_initrds(loaded_image, sections, initrds);
 
@@ -1280,9 +1338,11 @@ static EFI_STATUS run(EFI_HANDLE image) {
          * 3. UKI initrd
          * 4. Generated initrds
          * 5. initrd addons */
-        measure_and_append_ucode_addons(&all_initrds, &n_all_initrds, ucode_addons, n_ucode_addons, &parameters_measured);
+        measure_and_append_ucode_addons(
+                        &all_initrds, &n_all_initrds, ucode_addons, n_ucode_addons, &parameters_measured);
         extend_initrds(initrds, &all_initrds, &n_all_initrds);
-        measure_and_append_initrd_addons(&all_initrds, &n_all_initrds, initrd_addons, n_initrd_addons, &parameters_measured);
+        measure_and_append_initrd_addons(
+                        &all_initrds, &n_all_initrds, initrd_addons, n_initrd_addons, &parameters_measured);
 
         /* Export variables indicating what we measured */
         export_pcr_variables(sections_measured, parameters_measured, sysext_measured, confext_measured);
@@ -1304,8 +1364,18 @@ static EFI_STATUS run(EFI_HANDLE image) {
                 final_initrd = all_initrds[0];
 
         struct iovec kernel = IOVEC_MAKE(
-                        (const uint8_t*) loaded_image->ImageBase + sections[UNIFIED_SECTION_LINUX].memory_offset,
+                        (const uint8_t *) loaded_image->ImageBase +
+                                        sections[UNIFIED_SECTION_LINUX].memory_offset,
                         sections[UNIFIED_SECTION_LINUX].memory_size);
+
+#ifdef UKI_COMPONENTS_ENCRYPTION
+        printf("Please enter your passphrase for UKI decryption: ");
+        passphrase_len = read_passphrase(passphrase);
+        printf("\n");
+
+        decrypt_component(&kernel, passphrase, passphrase_len);
+        decrypt_component(&final_initrd, passphrase, passphrase_len);
+#endif
 
         err = linux_exec(image, cmdline, &kernel, &final_initrd);
         graphics_mode(false);

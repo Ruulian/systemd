@@ -172,6 +172,11 @@ efi_c_args += cc.get_supported_arguments(
         '-mstack-protector-guard=global',
 )
 
+# Enable UKI user provided components encryption
+if get_option('uki-encryption')
+        efi_c_args += '-DUKI_COMPONENTS_ENCRYPTION'
+endif
+
 # Debug information has little value in release builds as no normal human being knows
 # how to attach a debugger to EFI binaries running on real hardware. Anyone who does
 # certainly has the means to do their own dev build.
