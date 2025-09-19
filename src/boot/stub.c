@@ -15,6 +15,7 @@
 #include "part-discovery.h"
 #include "pe.h"
 #include "proto/shell-parameters.h"
+#include "proto/simple-text-io.h"
 #include "random-seed.h"
 #include "sbat.h"
 #include "secure-boot.h"
@@ -63,7 +64,12 @@ static size_t read_passphrase(uint8_t passphrase[PASSPHRASE_MAX_SIZE]) {
 
         while (i < PASSPHRASE_MAX_SIZE && console_key_read(&key, UINT64_MAX) == EFI_SUCCESS &&
                !IN_SET(key, KEYPRESS(0, 0, '\r'), KEYPRESS(0, 0, '\n'))) {
-                passphrase[i++] = key;
+                if (key == KEYPRESS(0, SCAN_DELETE, 0)) {
+                        if (i > 0)
+                                passphrase[--i] = '\0';
+                }
+                else
+                        passphrase[i++] = key;
         }
 
         return i;
